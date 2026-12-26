@@ -1,0 +1,6 @@
+{
+  "name": "محوّل اختبارات PDF إلى Google Forms",
+  "description": "أداة متخصصة لتحليل ملفات PDF التعليمية وحل أسئلة الاختيار من متعدد بدقة واستخراج الرسومات الهندسية والبيانية وتوليد سكريبت Google Apps Script جاهز للتنفيذ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
