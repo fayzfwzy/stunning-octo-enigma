@@ -1,5 +1,6 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import crypto from 'crypto';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
@@ -13,6 +14,180 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const AUTH_STORE_DIR = path.resolve(__dirname, '.data');
+const AUTH_STORE_PATH = path.resolve(AUTH_STORE_DIR, 'app-auth.json');
+
+interface StoredPasswordHash {
+  salt: string;
+  hash: string;
+  updatedAt: string;
+}
+
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_FAILED_ATTEMPTS = 8;
+const ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+
+function getEnvAppPassword(): string {
+  return typeof process.env.APP_PASSWORD === 'string'
+    ? process.env.APP_PASSWORD.trim()
+    : '';
+}
+
+function hashPassword(password: string): StoredPasswordHash {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return {
+    salt,
+    hash,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function verifyPasswordAgainstHash(
+  password: string,
+  stored: StoredPasswordHash
+): boolean {
+  try {
+    const derived = crypto.scryptSync(password, stored.salt, 64);
+    const expected = Buffer.from(stored.hash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function verifyPasswordAgainstEnv(password: string, envPassword: string): boolean {
+  const a = crypto.createHash('sha256').update(password).digest();
+  const b = crypto.createHash('sha256').update(envPassword).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function readClaimedHash(): StoredPasswordHash | null {
+  try {
+    if (!fs.existsSync(AUTH_STORE_PATH)) return null;
+    const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<StoredPasswordHash>;
+    if (
+      typeof parsed.salt === 'string' &&
+      parsed.salt.length > 0 &&
+      typeof parsed.hash === 'string' &&
+      parsed.hash.length > 0
+    ) {
+      return {
+        salt: parsed.salt,
+        hash: parsed.hash,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeClaimedHash(record: StoredPasswordHash): void {
+  fs.mkdirSync(AUTH_STORE_DIR, { recursive: true, mode: 0o700 });
+  const tmpPath = `${AUTH_STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, AUTH_STORE_PATH);
+}
+
+function isPasswordConfigured(): boolean {
+  return Boolean(getEnvAppPassword() || readClaimedHash());
+}
+
+function signSessionToken(): string {
+  const payload = {
+    exp: Date.now() + SESSION_TTL_MS,
+    nonce: crypto.randomBytes(12).toString('hex'),
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifySessionToken(token: string | undefined): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [encodedPayload, signature] = parts;
+  if (!encodedPayload || !signature) return false;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(encodedPayload)
+      .digest();
+    const providedSig = Buffer.from(signature, 'base64url');
+    if (expectedSig.length !== providedSig.length) return false;
+    if (!crypto.timingSafeEqual(expectedSig, providedSig)) return false;
+
+    const payload = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8')
+    ) as { exp?: number };
+    return typeof payload.exp === 'number' && payload.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
+  const token = authHeader.slice(7).trim();
+  return token.length > 0 ? token : undefined;
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!verifySessionToken(token)) {
+    res.status(401).json({
+      error: 'يرجى إدخال كلمة المرور لفتح التطبيق والمتابعة.',
+      code: 'AUTH_REQUIRED',
+    });
+    return;
+  }
+  next();
+}
+
+function getClientKey(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function isRateLimited(clientKey: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(clientKey);
+  if (!entry) return false;
+  if (entry.resetAt <= now) {
+    loginAttempts.delete(clientKey);
+    return false;
+  }
+  return entry.count >= MAX_FAILED_ATTEMPTS;
+}
+
+function recordFailedAttempt(clientKey: string): void {
+  const now = Date.now();
+  const entry = loginAttempts.get(clientKey);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(clientKey, { count: 1, resetAt: now + ATTEMPT_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+  if (loginAttempts.size > 500) {
+    for (const [key, val] of loginAttempts) {
+      if (val.resetAt <= now) loginAttempts.delete(key);
+    }
+  }
+}
 
 function getAiClient(timeoutMs = 30000): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -358,6 +533,7 @@ function formatServerError(error: unknown, defaultMsg: string): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '45mb' }));
 
@@ -365,7 +541,127 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/analyze-page', async (req: Request, res: Response) => {
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    const configured = isPasswordConfigured();
+    const authenticated = configured && verifySessionToken(token);
+    res.json({
+      configured,
+      authenticated,
+    });
+  });
+
+  app.post('/api/auth/setup', (req: Request, res: Response) => {
+    try {
+      if (isPasswordConfigured()) {
+        res.status(409).json({
+          error: 'تم تعيين كلمة المرور بالفعل.',
+        });
+        return;
+      }
+
+      const { password, confirmPassword } = req.body as {
+        password?: unknown;
+        confirmPassword?: unknown;
+      };
+
+      if (typeof password !== 'string') {
+        res.status(400).json({ error: 'يرجى إدخال كلمة مرور صالحة.' });
+        return;
+      }
+
+      const trimmed = password.trim();
+      if (trimmed.length < 4 || trimmed.length > 128) {
+        res.status(400).json({
+          error: 'يجب أن تتكون كلمة المرور من ٤ أحرف على الأقل.',
+        });
+        return;
+      }
+
+      if (confirmPassword !== undefined && confirmPassword !== password) {
+        res.status(400).json({
+          error: 'كلمتا المرور غير متطابقتين.',
+        });
+        return;
+      }
+
+      const hashed = hashPassword(trimmed);
+      writeClaimedHash(hashed);
+
+      const token = signSessionToken();
+      res.json({
+        configured: true,
+        authenticated: true,
+        token,
+      });
+    } catch (error) {
+      console.error('[/api/auth/setup] failed:', error);
+      res.status(500).json({
+        error: 'تعذر حفظ كلمة المرور، يرجى المحاولة مرة أخرى.',
+      });
+    }
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    try {
+      const clientKey = getClientKey(req);
+      if (isRateLimited(clientKey)) {
+        res.status(429).json({
+          error: 'تم تجاوز عدد المحاولات المسموح بها. يرجى الانتظار بضع دقائق ثم المحاولة مرة أخرى.',
+        });
+        return;
+      }
+
+      const envPassword = getEnvAppPassword();
+      const storedHash = readClaimedHash();
+      if (!envPassword && !storedHash) {
+        res.status(400).json({
+          error: 'لم يتم تعيين كلمة المرور بعد.',
+          code: 'NOT_CONFIGURED',
+        });
+        return;
+      }
+
+      const { password } = req.body as { password?: unknown };
+      if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
+        recordFailedAttempt(clientKey);
+        res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+        return;
+      }
+
+      const trimmed = password.trim();
+      const valid = envPassword
+        ? verifyPasswordAgainstEnv(trimmed, envPassword)
+        : storedHash
+          ? verifyPasswordAgainstHash(trimmed, storedHash)
+          : false;
+
+      if (!valid) {
+        recordFailedAttempt(clientKey);
+        res.status(401).json({ error: 'كلمة المرور غير صحيحة، حاول مرة أخرى.' });
+        return;
+      }
+
+      loginAttempts.delete(clientKey);
+      const token = signSessionToken();
+      res.json({
+        configured: true,
+        authenticated: true,
+        token,
+      });
+    } catch (error) {
+      console.error('[/api/auth/login] failed:', error);
+      res.status(500).json({
+        error: 'حدث خطأ أثناء التحقق من كلمة المرور.',
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.post('/api/analyze-page', requireAuth, async (req: Request, res: Response) => {
     try {
       const { pageNumber, imageDataUrl, extractedText } = req.body as {
         pageNumber?: number;
@@ -432,7 +728,7 @@ ${extractedText ? `\nالنص المستخرج من طبقة الـ PDF للمس
     }
   });
 
-  app.post('/api/analyze-batch', async (req: Request, res: Response) => {
+  app.post('/api/analyze-batch', requireAuth, async (req: Request, res: Response) => {
     try {
       const { pages } = req.body as {
         pages?: Array<{
@@ -511,7 +807,7 @@ ${extractedText ? `\nالنص المستخرج من طبقة الـ PDF للمس
     }
   });
 
-  app.post('/api/verify-question', async (req: Request, res: Response) => {
+  app.post('/api/verify-question', requireAuth, async (req: Request, res: Response) => {
     try {
       const { questionText, choices, figureDataUrl } = req.body as {
         questionText?: string;

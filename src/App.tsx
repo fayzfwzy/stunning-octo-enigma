@@ -11,6 +11,7 @@ import {
   FileText,
   FileUp,
   Loader2,
+  Lock,
   Plus,
   Presentation,
   RefreshCw,
@@ -21,6 +22,7 @@ import { AppsScriptPanel } from './components/AppsScriptPanel';
 import { FigureCropModal } from './components/FigureCropModal';
 import { MathFormulasSection } from './components/MathFormulasSection';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { useAppAuth } from './components/PasswordGate';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuestionCard } from './components/QuestionCard';
 import {
@@ -109,6 +111,7 @@ interface AnalyzedBatchResponse {
 }
 
 export default function App() {
+  const { authToken, lockApp } = useAppAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cancelAnalysisRef = useRef(false);
 
@@ -325,7 +328,10 @@ export default function App() {
       try {
         const res = await fetch('/api/analyze-page', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
           body: JSON.stringify({
             pageNumber: page.pageNumber,
             imageDataUrl: page.imageDataUrl,
@@ -334,6 +340,10 @@ export default function App() {
         });
 
         const payload = (await res.json()) as AnalyzedPageResponse & { error?: string };
+        if (res.status === 401) {
+          lockApp();
+          throw new Error(payload.error || 'انتهت الجلسة، يرجى إدخال كلمة المرور.');
+        }
         if (!res.ok) {
           throw new Error(payload.error || `فشل التحليل برمز ${res.status}`);
         }
@@ -368,7 +378,10 @@ export default function App() {
       try {
         const res = await fetch('/api/analyze-batch', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
           body: JSON.stringify({
             pages: batchPages.map((p) => ({
               pageNumber: p.pageNumber,
@@ -379,6 +392,10 @@ export default function App() {
         });
 
         const payload = (await res.json()) as AnalyzedBatchResponse & { error?: string };
+        if (res.status === 401) {
+          lockApp();
+          throw new Error(payload.error || 'انتهت الجلسة، يرجى إدخال كلمة المرور.');
+        }
         if (!res.ok) {
           throw new Error(payload.error || `فشل التحليل برمز ${res.status}`);
         }
@@ -1146,7 +1163,10 @@ export default function App() {
     try {
       const res = await fetch('/api/verify-question', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           questionText: question.questionText,
           choices: question.choices,
@@ -1158,6 +1178,10 @@ export default function App() {
         detailedExplanation: string;
         error?: string;
       };
+      if (res.status === 401) {
+        lockApp();
+        throw new Error(data.error || 'انتهت الجلسة، يرجى إدخال كلمة المرور.');
+      }
       if (!res.ok) {
         throw new Error(data.error || 'تعذر التحقق من السؤال.');
       }
@@ -1256,8 +1280,18 @@ export default function App() {
             </a>
           </nav>
 
-          {/* Zone 3: Install App & Primary Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 3: Install App, Lock & Primary Action */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={lockApp}
+              title="قفل التطبيق"
+              aria-label="قفل التطبيق"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">قفل</span>
+            </button>
             <PWAInstallButton />
             <button
               type="button"
